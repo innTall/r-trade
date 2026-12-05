@@ -12,11 +12,18 @@ const { isLoading: isBingxLoading, sendOrderToBingx } = useBingxOrder();
 
 const confirmedLongSymbol = ref("");
 async function confirmLongSymbol() {
-	confirmedLongSymbol.value = store.L_symbol;
-	if (store.L_symbol) {
+	const cleanSymbol = String(store.L_symbol ?? "").trim().toUpperCase();
+	store.L_symbol = cleanSymbol;
+	confirmedLongSymbol.value = cleanSymbol;
+	if (cleanSymbol) {
 		// Подтягиваем precision и minQty для выбранного символа
-		await store.fetchContractSpecs(store.L_symbol);
+		await store.fetchContractSpecs(cleanSymbol);
 	}
+}
+
+function handleSymbolClear() {
+	store.L_symbol = "";
+	confirmedLongSymbol.value = "";
 }
 
 const { L1, L2, L3, L5, L10, L11, L12, L13, L14, longMessage, longErrors, a4 } = useTradeCalc();
@@ -37,6 +44,7 @@ function parsePositiveNumber(value, label) {
 
 function clearAllLong() {
 	store.L_symbol = "";
+	confirmedLongSymbol.value = "";
 	store.L4 = 25;
 	store.L6 = "";
 	store.L7 = "";
@@ -52,9 +60,15 @@ async function sendTelegram() {
 async function sendBingx() {
 	if (isBingxLoading.value) return;
 
-	const symbol = String(store.L_symbol ?? "").trim();
+	const symbol = String(store.L_symbol ?? "").trim().toUpperCase();
 	if (!symbol) {
 		alert("Заполните символ перед отправкой на BingX.");
+		return;
+	}
+
+	const leverageResult = parsePositiveNumber(store.L4, "Плечо");
+	if (leverageResult.error) {
+		alert(leverageResult.error);
 		return;
 	}
 
@@ -65,9 +79,50 @@ async function sendBingx() {
 	}
 	const entryPrice = entryPriceResult.value;
 
-	const contracts = Number(L1.value) || (Number(store.L2 || 10) * Number(store.L4 || 25)) / entryPrice;
+	const stopPriceResult = parsePositiveNumber(store.L7, "Stop Loss");
+	if (stopPriceResult.error) {
+		alert(stopPriceResult.error);
+		return;
+	}
+	if (stopPriceResult.value >= entryPrice) {
+		alert("Для длинной позиции Stop Loss должен быть ниже цены входа.");
+		return;
+	}
+
+	const tp1PriceResult = parsePositiveNumber(store.L8, "TP1");
+	if (tp1PriceResult.error) {
+		alert(tp1PriceResult.error);
+		return;
+	}
+	if (tp1PriceResult.value <= entryPrice) {
+		alert("Для длинной позиции TP1 должен быть выше цены входа.");
+		return;
+	}
+
+	const tp2PriceResult = parsePositiveNumber(store.L9, "TP2");
+	if (tp2PriceResult.error) {
+		alert(tp2PriceResult.error);
+		return;
+	}
+	if (tp2PriceResult.value <= entryPrice || tp2PriceResult.value <= tp1PriceResult.value) {
+		alert("Для длинной позиции TP2 должен быть выше цены входа и выше TP1.");
+		return;
+	}
+
+	if (longErrors.value?.L6 || longErrors.value?.L7 || longErrors.value?.L8 || longErrors.value?.L9) {
+		alert("Проверьте корректность введенных цен перед отправкой ордера.");
+		return;
+	}
+
+	const contracts = Number(L1.value);
 	if (!Number.isFinite(contracts) || contracts <= 0) {
-		alert("Не удалось рассчитать корректное количество контрактов. Проверьте цену, риск и плечо.");
+		alert("Не удалось рассчитать корректное количество контрактов. Проверьте параметры сделки.");
+		return;
+	}
+
+	const minQty = Number(store.contractSpecs?.tradeMinQuantity);
+	if (Number.isFinite(minQty) && minQty > 0 && contracts < minQty) {
+		alert(`Рассчитанный объем (${contracts}) меньше минимального для контракта (${minQty}).`);
 		return;
 	}
 
@@ -88,65 +143,32 @@ async function sendBingx() {
 	const remQty = remQtyVal.toFixed(precision);
 
 	const symbolFormatted = symbol.includes("-")
-		? symbol.toUpperCase()
-		: `${symbol.toUpperCase()}-USDT`;
+		? symbol
+		: symbol.endsWith("USDT")
+			? `${symbol.slice(0, -4)}-USDT`
+			: `${symbol}-USDT`;
 
-	// Формируем расширенный пакет параметров для отправки на бэкенд
 	const orderParams = {
 		symbol: symbolFormatted,
 		side: "BUY",
 		price: entryPrice,
-		quantity,       // Общий объем (totalQty)
-		tp1Qty,         // Объем для TP1 (например, 50%)
-		remQty,         // Остаток объема для TP2
-		tp1Price: store.L8 ? Number(store.L8) : null,
-		tp2Price: store.L9 ? Number(store.L9) : null
+		quantity,
+		tp1Qty,
+		remQty,
+		tp1Price: tp1PriceResult.value,
+		tp2Price: tp2PriceResult.value,
+		stopLoss: {
+			stopPrice: stopPriceResult.value
+		},
+		takeProfit: {
+			stopPrice: tp2PriceResult.value
+		}
 	};
 
-	let successParts = ["Лимитный ордер"];
-
-	// Встраиваем Stop Loss (store.L7), если задан
-	const hasStopLoss = String(store.L7 ?? "").trim() !== "";
-	if (hasStopLoss) {
-		const stopPriceResult = parsePositiveNumber(store.L7, "Stop Loss");
-		if (stopPriceResult.error) {
-			alert(stopPriceResult.error);
-			return;
-		}
-		if (stopPriceResult.value >= entryPrice) {
-			alert("Для длинной позиции Stop Loss должен быть ниже цены входа.");
-			return;
-		}
-		orderParams.stopLoss = {
-			stopPrice: stopPriceResult.value
-		};
-		successParts.push("Stop Loss");
-	}
-
-	// Встраиваем TP2 / Entire Position (store.L9), если задан
-	const hasTP2 = String(store.L9 ?? "").trim() !== "";
-	if (hasTP2) {
-		const tp2PriceResult = parsePositiveNumber(store.L9, "TP2");
-		if (tp2PriceResult.error) {
-			alert(tp2PriceResult.error);
-			return;
-		}
-		if (tp2PriceResult.value <= entryPrice) {
-			alert("Для длинной позиции TP2 должен быть выше цены входа.");
-			return;
-		}
-		orderParams.takeProfit = {
-			stopPrice: tp2PriceResult.value
-		};
-		successParts.push("TP2");
-	}
-
-	// Отправляем всё одним атомарным запросом
 	const res = await sendOrderToBingx(orderParams);
 
 	if (res.success) {
-		alert(`${successParts.join(" + ")} успешно размещены на BingX за один запрос! 🚀`);
-		console.log("Split details sent:", { tp1Qty, remQty });
+		alert("Лимитный ордер + Stop Loss + TP1 + TP2 успешно отправлены на BingX! 🚀");
 	} else {
 		alert(`Ошибка BingX [${res.bingxCode}]: ${res.error}`);
 	}
@@ -189,12 +211,12 @@ async function sendArchive() {
 		<div class="grid grid-cols-2 gap-4">
 			<!-- Left column -->
 			<div class="space-y-2">
-				<!-- TP2 (Защищено от мобильных запятых) -->
+				<!-- TP2 -->
 				<div class="relative">
 					<input v-model.number="store.L9" type="number" placeholder="TP2" class="w-full rounded-md bg-gray-800 border px-3 py-2 text-green-400 pr-8
                    focus:outline-none focus:ring-2 focus:ring-green-500"
 						:class="longErrors.L9 ? 'border-red-500' : 'border-gray-600'" />
-					<button v-if="store.L9" @click="store.L9 = ''"
+					<button v-if="store.L9 !== ''" @click="store.L9 = ''"
 						class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white">
 						🧹
 					</button>
@@ -205,7 +227,7 @@ async function sendArchive() {
 					<input v-model.number="store.L8" type="number" placeholder="TP1" class="w-full rounded-md bg-gray-800 border px-3 py-2 text-green-400 pr-8
                    focus:outline-none focus:ring-2 focus:ring-green-500"
 						:class="longErrors.L8 ? 'border-red-500' : 'border-gray-600'" />
-					<button v-if="store.L8" @click="store.L8 = ''"
+					<button v-if="store.L8 !== ''" @click="store.L8 = ''"
 						class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white">
 						🧹
 					</button>
@@ -215,18 +237,18 @@ async function sendArchive() {
 				<div class="relative">
 					<input v-model.number="store.L6" type="number" placeholder="Buy" class="w-full rounded-md bg-gray-800 border border-gray-600 px-3 py-2 text-blue-400 pr-8
                    focus:outline-none focus:ring-2 focus:ring-blue-500" />
-					<button v-if="store.L6" @click="store.L6 = ''"
+					<button v-if="store.L6 !== ''" @click="store.L6 = ''"
 						class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white">
 						🧹
 					</button>
 				</div>
 
-				<!-- SL (Защищено от мобильных запятых) -->
+				<!-- SL -->
 				<div class="relative">
 					<input v-model.number="store.L7" type="number" placeholder="SL" class="w-full rounded-md bg-gray-800 border px-3 py-2 text-red-400 pr-8
                    focus:outline-none focus:ring-2 focus:ring-red-500"
 						:class="longErrors.L7 ? 'border-red-500' : 'border-gray-600'" />
-					<button v-if="store.L7" @click="store.L7 = ''"
+					<button v-if="store.L7 !== ''" @click="store.L7 = ''"
 						class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white">
 						🧹
 					</button>
@@ -240,7 +262,7 @@ async function sendArchive() {
 					<input v-model="store.L_symbol" type="text" placeholder="SYMBOL" class="w-full rounded-md bg-gray-800 border border-gray-600 px-3 py-2 pr-8
            focus:outline-none focus:ring-2 focus:ring-indigo-500"
 						@input="store.L_symbol = store.L_symbol.toUpperCase()" @blur="confirmLongSymbol" />
-					<button v-if="store.L_symbol" @click="store.L_symbol = ''"
+					<button v-if="store.L_symbol !== ''" @click="handleSymbolClear"
 						class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white">
 						🧹
 					</button>
