@@ -1,5 +1,5 @@
 // netlify/functions/placeBingxBuy.js
-import {createHmac} from "node:crypto";
+import {createHmac, randomBytes} from "node:crypto";
 
 const BINGX_ORDER_URL =
   "https://open-api.bingx.com/openApi/swap/v2/trade/order";
@@ -109,6 +109,8 @@ export async function handler(event) {
     }
 
     const timestamp = Date.now();
+    // Короткий случайный суффикс гарантирует уникальность при повторных отправках
+    const uniqueSuffix = `${timestamp.toString().slice(-6)}_${randomBytes(2).toString("hex")}`;
 
     const paramsObj = {
       symbol: String(symbol),
@@ -121,10 +123,12 @@ export async function handler(event) {
       timestamp: String(timestamp)
     };
 
-    // Кодируем параметры TP1 в clientOrderId, чтобы бот мог их прочитать после активации позиции
+    // Кодируем параметры TP1 и уникальный суффикс в clientOrderId, чтобы избежать дублей
     if (tp1Price && tp1Qty) {
       const currentBeDiff = beDiff !== undefined ? beDiff : 0.2;
-      paramsObj.clientOrderId = `TP1_${tp1Price}_${tp1Qty}_${currentBeDiff}`;
+      paramsObj.clientOrderId = `TP1_${tp1Price}_${tp1Qty}_${currentBeDiff}_${uniqueSuffix}`;
+    } else {
+      paramsObj.clientOrderId = `ORD_${uniqueSuffix}`;
     }
 
     if (validatedStopLoss) {
@@ -170,35 +174,56 @@ export async function handler(event) {
         headers: {"X-BX-APIKEY": apiKey}
       });
     } catch (fetchErr) {
+      console.error(
+        "[placeBingxBuy] Network error calling BingX:",
+        fetchErr.message
+      );
       return jsonResponse(502, {
         error: "Unable to reach the BingX API",
         details: fetchErr.message
       });
     }
 
+    let rawText = "";
     let result;
     try {
-      const rawText = await response.text();
+      rawText = await response.text();
       result = JSON.parse(rawText);
     } catch (jsonErr) {
+      console.error("[placeBingxBuy] Non-JSON response from BingX:", {
+        status: response.status,
+        rawText
+      });
       return jsonResponse(502, {error: "BingX API returned non-JSON response"});
     }
 
-    if (!result || (result.code !== 0 && result.code !== "0")) {
+    const orderId =
+      result?.data?.order?.orderId ??
+      result?.data?.orderId ??
+      null;
+
+    if (!response.ok || !result || (result.code !== 0 && result.code !== "0")) {
+      console.error(
+        "[placeBingxBuy] BingX rejected order:",
+        JSON.stringify(result)
+      );
       return jsonResponse(200, {
         success: false,
         error:
           result?.msg || result?.message || "BingX API reported an order error",
-        bingxCode: result?.code || "UNKNOWN"
+        bingxCode: result?.code ?? response.status
       });
     }
 
     return jsonResponse(200, {
       success: true,
+      orderId,
+      clientOrderId: paramsObj.clientOrderId,
       data: result.data,
       receivedAt: new Date().toISOString()
     });
   } catch (err) {
+    console.error("[placeBingxBuy] Unhandled function error:", err);
     return jsonResponse(500, {
       success: false,
       error: "Internal server error in Netlify function",

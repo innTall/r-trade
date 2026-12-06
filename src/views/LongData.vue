@@ -57,6 +57,37 @@ async function sendTelegram() {
 	await sendTelegramMessage(longMessage.value);
 }
 
+// Запускаем отложенную проверку наличия ордера на бирже через 5 секунд
+function scheduleOrderVerification(symbol, orderId, delayMs = 5000) {
+	if (!symbol || !orderId) return;
+
+	setTimeout(async () => {
+		try {
+			const resp = await fetch("/.netlify/functions/checkOrderStatus", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ symbol, orderId })
+			});
+
+			const checkData = await resp.json();
+
+			if (!resp.ok || !checkData?.success || !checkData?.found) {
+				const statusInfo = checkData?.status ? ` (${checkData.status})` : "";
+				const reasonInfo = checkData?.error ? `: ${checkData.error}` : "";
+				alert(
+					`Warning: Order ${orderId} on ${symbol} is not active after 5s${statusInfo}${reasonInfo}. Please check BingX manually.`
+				);
+			}
+		} catch (verifyErr) {
+			// Ошибка сети при проверке не должна ломать интерфейс, но предупредим пользователя
+			console.error("[OrderVerify] Failed to verify order after 5s:", verifyErr);
+			alert(
+				`Warning: Could not verify order ${orderId} on ${symbol} after 5s. Please check BingX manually.`
+			);
+		}
+	}, delayMs);
+}
+
 async function sendBingx() {
 	if (isBingxLoading.value) return;
 
@@ -177,6 +208,11 @@ async function sendBingx() {
 		} catch (tgError) {
 			// Ошибка отправки в Telegram не должна отменять факт размещения ордера на BingX
 			console.error("Telegram notification failed:", tgError);
+		}
+
+		// Проверяем через 5 секунд, что ордер действительно остался на бирже
+		if (res.orderId) {
+			scheduleOrderVerification(orderParams.symbol, res.orderId, 5000);
 		}
 
 		const orderInfo = res.orderId ? ` (ID: ${res.orderId})` : "";
