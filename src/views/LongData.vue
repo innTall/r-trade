@@ -167,12 +167,24 @@ async function sendBingx() {
 
 	const res = await sendOrderToBingx(orderParams);
 
-	if (res.success) {
-		// Отправляем уведомление о размещенном ордере в Telegram
-		await sendTelegramMessage(longMessage.value);
-		alert("LimitOrder + SL + TP1 + TP2 successfully placed on BingX! 🚀");
+	// Проверяем строгое подтверждение размещения ордера со стороны бэкенда и биржи
+	const isOrderConfirmed = Boolean(res && res.success === true);
+
+	if (isOrderConfirmed) {
+		try {
+			// Отправляем уведомление в Telegram только после подтверждения ордера биржей
+			await sendTelegramMessage(longMessage.value);
+		} catch (tgError) {
+			// Ошибка отправки в Telegram не должна отменять факт размещения ордера на BingX
+			console.error("Telegram notification failed:", tgError);
+		}
+
+		const orderInfo = res.orderId ? ` (ID: ${res.orderId})` : "";
+		alert(`LimitOrder + SL + TP1 + TP2 placed on BingX${orderInfo}!`);
 	} else {
-		alert(`Error BingX [${res.bingxCode}]: ${res.error}`);
+		const codePart = res?.bingxCode ? `[${res.bingxCode}] ` : "";
+		const errorText = res?.error || "Order was rejected by BingX or confirmation failed.";
+		alert(`BingX order failed ${codePart}${errorText}`);
 	}
 }
 
