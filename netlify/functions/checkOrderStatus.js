@@ -1,8 +1,12 @@
 // netlify/functions/checkOrderStatus.js
 import {createHmac} from "node:crypto";
 
-const BINGX_GET_ORDER_URL =
-  "https://open-api.bingx.com/openApi/swap/v2/trade/order";
+const BINGX_BASE_URL = "https://open-api.bingx.com";
+const BINGX_GET_ORDER_URL = `${BINGX_BASE_URL}/openApi/swap/v2/trade/order`;
+const BINGX_OPEN_ORDERS_URL = `${BINGX_BASE_URL}/openApi/swap/v2/trade/openOrders`;
+const BINGX_ALL_ORDERS_URL = `${BINGX_BASE_URL}/openApi/swap/v2/trade/allOrders`;
+
+const ALIVE_STATUSES = new Set(["NEW", "PARTIALLY_FILLED", "FILLED"]);
 
 function jsonResponse(statusCode, body) {
   return {
@@ -10,6 +14,85 @@ function jsonResponse(statusCode, body) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body)
   };
+}
+
+function signRequest(secretKey, params) {
+  const sortedKeys = Object.keys(params).sort();
+  let signString = "";
+  for (let i = 0; i < sortedKeys.length; i++) {
+    if (i > 0) signString += "&";
+    signString += `${sortedKeys[i]}=${params[sortedKeys[i]]}`;
+  }
+  return createHmac("sha256", secretKey).update(signString).digest("hex");
+}
+
+async function signedGet(endpointUrl, apiKey, secretKey, extraParams = {}) {
+  const paramsObj = {
+    ...extraParams,
+    timestamp: String(Date.now())
+  };
+
+  const sortedKeys = Object.keys(paramsObj).sort();
+  let signString = "";
+  for (let i = 0; i < sortedKeys.length; i++) {
+    if (i > 0) signString += "&";
+    signString += `${sortedKeys[i]}=${paramsObj[sortedKeys[i]]}`;
+  }
+
+  const signature = createHmac("sha256", secretKey)
+    .update(signString)
+    .digest("hex");
+
+  let encodedParams = "";
+  for (let i = 0; i < sortedKeys.length; i++) {
+    if (i > 0) encodedParams += "&";
+    const key = sortedKeys[i];
+    encodedParams += `${key}=${encodeURIComponent(paramsObj[key])}`;
+  }
+
+  const url = `${endpointUrl}?${encodedParams}&signature=${signature}`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: {"X-BX-APIKEY": apiKey}
+  });
+
+  const rawText = await response.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = null;
+  }
+
+  return {
+    httpOk: response.ok,
+    statusCode: response.status,
+    parsed,
+    rawText
+  };
+}
+
+function extractOrdersList(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  if (Array.isArray(payload.data?.orders)) return payload.data.orders;
+  if (Array.isArray(payload.data)) return payload.data;
+  return [];
+}
+
+function matchOrder(orders, targetOrderId, targetClientOrderId) {
+  const idStr = targetOrderId != null ? String(targetOrderId).trim() : "";
+  const clientIdStr =
+    targetClientOrderId != null ? String(targetClientOrderId).trim() : "";
+
+  return orders.find((o) => {
+    if (!o || typeof o !== "object") return false;
+    const byId =
+      idStr &&
+      (String(o.orderId ?? "") === idStr || String(o.id ?? "") === idStr);
+    const byClientId =
+      clientIdStr && String(o.clientOrderId ?? "") === clientIdStr;
+    return byId || byClientId;
+  });
 }
 
 export async function handler(event) {
@@ -37,83 +120,124 @@ export async function handler(event) {
       });
     }
 
-    const {symbol, orderId} = requestData || {};
+    const {symbol, orderId, clientOrderId} = requestData || {};
+    const cleanSymbol = typeof symbol === "string" ? symbol.trim() : "";
+    const cleanOrderId =
+      orderId !== undefined && orderId !== null ? String(orderId).trim() : "";
+    const cleanClientOrderId =
+      typeof clientOrderId === "string" ? clientOrderId.trim() : "";
 
-    if (
-      typeof symbol !== "string" ||
-      !symbol.trim() ||
-      (typeof orderId !== "string" && typeof orderId !== "number") ||
-      !String(orderId).trim()
-    ) {
+    if (!cleanSymbol || (!cleanOrderId && !cleanClientOrderId)) {
       return jsonResponse(400, {
-        error: "Both symbol and orderId are required to check order status"
+        error:
+          "Symbol and at least orderId or clientOrderId are required to check order status"
       });
     }
 
-    const paramsObj = {
-      symbol: String(symbol).trim(),
-      orderId: String(orderId).trim(),
-      timestamp: String(Date.now())
-    };
+    // 1. Пробуем прямой запрос по orderId, если он передан
+    if (cleanOrderId) {
+      const directResp = await signedGet(
+        BINGX_GET_ORDER_URL,
+        apiKey,
+        secretKey,
+        {
+          symbol: cleanSymbol,
+          orderId: cleanOrderId
+        }
+      );
 
-    const sortedKeys = Object.keys(paramsObj).sort();
-    let signString = "";
-    for (let i = 0; i < sortedKeys.length; i++) {
-      if (i > 0) signString += "&";
-      signString += sortedKeys[i] + "=" + paramsObj[sortedKeys[i]];
+      if (directResp.parsed === null) {
+        return jsonResponse(502, {
+          success: false,
+          found: false,
+          error: "BingX API returned non-JSON response during order check"
+        });
+      }
+
+      const result = directResp.parsed;
+      const codeOk =
+        directResp.httpOk &&
+        result &&
+        (result.code === 0 || result.code === "0");
+
+      if (codeOk) {
+        const orderObj = result?.data?.order || result?.data || {};
+        const status = String(orderObj.status || "UNKNOWN").toUpperCase();
+        const isAlive = ALIVE_STATUSES.has(status);
+
+        if (isAlive) {
+          return jsonResponse(200, {
+            success: true,
+            found: true,
+            status,
+            order: orderObj
+          });
+        }
+      }
     }
 
-    const signature = createHmac("sha256", secretKey)
-      .update(signString)
-      .digest("hex");
-
-    let encodedParams = "";
-    for (let i = 0; i < sortedKeys.length; i++) {
-      if (i > 0) encodedParams += "&";
-      const key = sortedKeys[i];
-      encodedParams += key + "=" + encodeURIComponent(paramsObj[key]);
-    }
-
-    const url = `${BINGX_GET_ORDER_URL}?${encodedParams}&signature=${signature}`;
-
-    const response = await fetch(url, {
-      method: "GET",
-      headers: {"X-BX-APIKEY": apiKey}
+    // 2. Запасная проверка через открытые ордера (избегаем ложных NOT_FOUND при задержке индексации)
+    const openResp = await signedGet(BINGX_OPEN_ORDERS_URL, apiKey, secretKey, {
+      symbol: cleanSymbol
     });
 
-    const rawText = await response.text();
-    let result;
-    try {
-      result = JSON.parse(rawText);
-    } catch {
-      return jsonResponse(502, {
-        success: false,
-        found: false,
-        error: "BingX API returned non-JSON response during order check"
-      });
+    if (
+      openResp.httpOk &&
+      openResp.parsed &&
+      (openResp.parsed.code === 0 || openResp.parsed.code === "0")
+    ) {
+      const openOrders = extractOrdersList(openResp.parsed);
+      const foundOpen = matchOrder(
+        openOrders,
+        cleanOrderId,
+        cleanClientOrderId
+      );
+      if (foundOpen) {
+        const status = String(foundOpen.status || "NEW").toUpperCase();
+        return jsonResponse(200, {
+          success: true,
+          found: true,
+          status,
+          order: foundOpen
+        });
+      }
     }
 
-    // Если BingX вернул ошибку (например, ордер не найден), сообщаем что ордер не подтверждён
-    if (!response.ok || !result || (result.code !== 0 && result.code !== "0")) {
-      return jsonResponse(200, {
-        success: true,
-        found: false,
-        status: "NOT_FOUND",
-        bingxCode: result?.code ?? response.status,
-        error: result?.msg || "Order not found on BingX"
-      });
-    }
+    // 3. Дополнительная проверка в истории ордеров (на случай мгновенного исполнения или заполнения)
+    const historyResp = await signedGet(
+      BINGX_ALL_ORDERS_URL,
+      apiKey,
+      secretKey,
+      {symbol: cleanSymbol, limit: 20}
+    );
 
-    const orderObj = result?.data?.order || result?.data || {};
-    const status = String(orderObj.status || "UNKNOWN").toUpperCase();
-    // Считаем ордер активным/принятым, если он стоит в стакане, частично или полностью исполнен
-    const isAlive = ["NEW", "PARTIALLY_FILLED", "FILLED"].includes(status);
+    if (
+      historyResp.httpOk &&
+      historyResp.parsed &&
+      (historyResp.parsed.code === 0 || historyResp.parsed.code === "0")
+    ) {
+      const historyOrders = extractOrdersList(historyResp.parsed);
+      const foundHistory = matchOrder(
+        historyOrders,
+        cleanOrderId,
+        cleanClientOrderId
+      );
+      if (foundHistory) {
+        const status = String(foundHistory.status || "UNKNOWN").toUpperCase();
+        return jsonResponse(200, {
+          success: true,
+          found: ALIVE_STATUSES.has(status),
+          status,
+          order: foundHistory
+        });
+      }
+    }
 
     return jsonResponse(200, {
       success: true,
-      found: isAlive,
-      status,
-      order: orderObj
+      found: false,
+      status: "NOT_FOUND",
+      error: "Order not found in active or recent orders on BingX"
     });
   } catch (err) {
     console.error("[checkOrderStatus] Error checking order status:", err);
