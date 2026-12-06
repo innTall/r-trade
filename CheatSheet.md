@@ -21,19 +21,12 @@ pnpm install
 ---
 
 ## 2. Запустить приложение локально
-
 ```powershell
 pnpm dev
-pnpm netlify:dev
-```
-
-Остановить сервер:
-
-```text
+pnpm netlify dev
 Ctrl+C
 ```
-
----
+https://rm-trade.netlify.app
 
 ## 3. Собрать production-версию
 

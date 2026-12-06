@@ -168,9 +168,11 @@ async function sendBingx() {
 	const res = await sendOrderToBingx(orderParams);
 
 	if (res.success) {
-		alert("Лимитный ордер + Stop Loss + TP1 + TP2 успешно отправлены на BingX! 🚀");
+		// Отправляем уведомление о размещенном ордере в Telegram
+		await sendTelegramMessage(longMessage.value);
+		alert("LimitOrder + SL + TP1 + TP2 successfully placed on BingX! 🚀");
 	} else {
-		alert(`Ошибка BingX [${res.bingxCode}]: ${res.error}`);
+		alert(`Error BingX [${res.bingxCode}]: ${res.error}`);
 	}
 }
 
