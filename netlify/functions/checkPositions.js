@@ -94,11 +94,23 @@ export const handler = async (event) => {
       try {
         const positionAmt = Number(pos.positionAmt);
         const entryPrice = Number(pos.avgPrice);
+        // Отсечка текущего цикла позиции, чтобы не учитывать ордера из прошлых сделок
+        const rawPosTime = Number(pos.createTime || pos.updateTime || 0);
+        const cycleCutoffTime = rawPosTime > 0 ? rawPosTime - 5000 : 0;
 
-        log("position_received", {symbol, positionAmt, entryPrice});
-        if (positionAmt <= 0) {
+        log("position_received", {
+          symbol,
+          positionAmt,
+          entryPrice,
+          cycleCutoffTime
+        });
+        if (
+          positionAmt <= 0 ||
+          !Number.isFinite(entryPrice) ||
+          entryPrice <= 0
+        ) {
           log("position_skipped_not_long", {symbol, positionAmt});
-          continue; // Работаем с Long
+          continue; // Работаем с Long в One-way Mode
         }
 
         // 2. Получаем открытые ордера для символа
@@ -130,9 +142,13 @@ export const handler = async (event) => {
 
         const openOrders = ordersResult.data.orders || ordersResult.data;
 
-        // Ищем текущие защитные и целевые ордера
+        // Ищем текущие защитные и целевые ордера текущего цикла позиции
         const tp1Order = openOrders.find(
-          (o) => o.reduceOnly === true && o.side === "SELL" && o.type === "LIMIT"
+          (o) =>
+            o.reduceOnly === true &&
+            o.side === "SELL" &&
+            o.type === "LIMIT" &&
+            Number(o.time || o.updateTime || 0) >= cycleCutoffTime
         );
         const stopLossOrder = openOrders.find(
           (o) => o.type === "STOP_MARKET" || o.type === "STOP"
@@ -144,15 +160,15 @@ export const handler = async (event) => {
           hasStopLoss: Boolean(stopLossOrder)
         });
 
-        // Запрашиваем историю ордеров для получения clientOrderId (с зашитым beDiff) и статуса TP1
+        // 3. Запрашиваем историю ордеров и фильтруем только ордера текущего цикла позиции
         step = "fetching_order_history";
-        log("fetching_order_history", {symbol, limit: 15});
+        log("fetching_order_history", {symbol, limit: 20});
         const historyResult = await bingxRequest(
           "/openApi/swap/v2/trade/allOrders",
           "GET",
           apiKey,
           secretKey,
-          {symbol, limit: 15}
+          {symbol, limit: 20}
         );
         log("order_history_response_received", {
           symbol,
@@ -170,78 +186,87 @@ export const handler = async (event) => {
           });
           continue;
         }
-        const ordersHistory = historyResult.data.orders || historyResult.data;
 
-        // Извлекаем beDiff из тега clientOrderId исходного ордера входа
+        const rawHistory = historyResult.data.orders || historyResult.data;
+        const cycleOrders = Array.isArray(rawHistory)
+          ? rawHistory.filter(
+              (o) => Number(o.time || o.updateTime || 0) >= cycleCutoffTime
+            )
+          : [];
+
+        // Извлекаем beDiff и параметры TP1 из тега clientOrderId текущего входа
         step = "parsing_client_order_id";
-        const entryOrder = ordersHistory.find(
+        const entryOrder = cycleOrders.find(
           (o) => o.clientOrderId && o.clientOrderId.startsWith("TP1_")
         );
-        const clientOrderId = entryOrder?.clientOrderId;
+        const clientOrderId = entryOrder?.clientOrderId || null;
         log("parsing_client_order_id", {
           symbol,
-          clientOrderId: clientOrderId || null
+          clientOrderId
         });
 
         let beDiffPercent = 0.2; // Дефолт на крайний случай
-        if (entryOrder && entryOrder.clientOrderId) {
-          const parts = entryOrder.clientOrderId.split("_");
-          if (parts[3] !== undefined) {
+        let tp1PriceFromTag = null;
+        let tp1QtyFromTag = null;
+        if (clientOrderId) {
+          const parts = clientOrderId.split("_");
+          if (parts[1]) tp1PriceFromTag = Number(parts[1]);
+          if (parts[2]) tp1QtyFromTag = Number(parts[2]);
+          if (parts[3] !== undefined && !Number.isNaN(Number(parts[3]))) {
             beDiffPercent = Number(parts[3]);
           }
         }
         log("client_order_id_parsed", {
           symbol,
-          clientOrderId: clientOrderId || null,
+          clientOrderId,
+          tp1PriceFromTag,
+          tp1QtyFromTag,
           beDiffPercent
         });
 
-        // СЦЕНАРИЙ А: Позиция открыта, но лимитный ордер TP1 еще вообще не выставлен на биржу
+        // СЦЕНАРИЙ А: Позиция открыта, но лимитный reduce-only TP1 еще не выставлен в текущем цикле
         if (!tp1Order && entryOrder) {
-          const existingTp1InHistory = ordersHistory.find(
+          const existingTp1InCycle = cycleOrders.find(
             (o) =>
               o.reduceOnly === true && o.side === "SELL" && o.type === "LIMIT"
           );
 
-          if (!existingTp1InHistory) {
-            const parts = entryOrder.clientOrderId.split("_");
-            const tp1Price = parts[1];
-            const tp1Qty = parts[2];
+          if (!existingTp1InCycle && tp1PriceFromTag > 0 && tp1QtyFromTag > 0) {
+            const tp1Params = {
+              symbol,
+              side: "SELL",
+              positionSide: "BOTH",
+              type: "LIMIT",
+              price: String(tp1PriceFromTag),
+              quantity: String(tp1QtyFromTag),
+              timeInForce: "GTC",
+              reduceOnly: "true"
+            };
 
-            if (tp1Price && tp1Qty) {
-              // Автоматически выставляем лимитный TP1 ордер
-              const tp1Params = {
-                symbol,
-                side: "SELL",
-                positionSide: "BOTH",
-                type: "LIMIT",
-                price: String(tp1Price),
-                quantity: String(tp1Qty),
-                timeInForce: "GTC",
-                reduceOnly: "true"
-              };
-
-              step = "placing_missing_tp1";
-              log("placing_missing_tp1", {symbol, price: tp1Params.price});
-              const tp1Result = await bingxRequest(
-                "/openApi/swap/v2/trade/order",
-                "POST",
-                apiKey,
-                secretKey,
-                tp1Params
-              );
-              log("missing_tp1_placement_response", {
-                symbol,
-                responseCode: tp1Result.code
-              });
-              continue; // Переходим к следующей итерации
-            }
+            step = "placing_missing_tp1";
+            log("placing_missing_tp1", {
+              symbol,
+              price: tp1Params.price,
+              quantity: tp1Params.quantity
+            });
+            const tp1Result = await bingxRequest(
+              "/openApi/swap/v2/trade/order",
+              "POST",
+              apiKey,
+              secretKey,
+              tp1Params
+            );
+            log("missing_tp1_placement_response", {
+              symbol,
+              responseCode: tp1Result.code
+            });
+            continue;
           }
         }
 
-        // СЦЕНАРИЙ Б: Проверяем, действительно ли TP1 исполнен (FILLED)
+        // СЦЕНАРИЙ Б: Проверяем, действительно ли TP1 исполнен (FILLED) в текущем цикле
         step = "detecting_filled_tp1";
-        const filledTp1Order = ordersHistory.find(
+        const filledTp1Order = cycleOrders.find(
           (o) =>
             o.reduceOnly === true &&
             o.side === "SELL" &&
@@ -256,7 +281,7 @@ export const handler = async (event) => {
         });
 
         if (filledTp1Order) {
-          // Корректно рассчитываем цену безубытка с учетом beDiff из настроек модалки
+          // Рассчитываем цену безубытка с учетом beDiff из тега ордера
           const breakEvenPrice = Number(
             (entryPrice * (1 + beDiffPercent / 100)).toFixed(6)
           );
@@ -264,7 +289,8 @@ export const handler = async (event) => {
             symbol,
             entryPrice,
             beDiffPercent,
-            breakEvenPrice
+            breakEvenPrice,
+            remainingQty: positionAmt
           });
 
           let needToUpdateSl = true;
@@ -272,21 +298,29 @@ export const handler = async (event) => {
             const currentSlPrice = Number(
               stopLossOrder.stopPrice || stopLossOrder.price
             );
-            if (currentSlPrice >= breakEvenPrice) {
-              needToUpdateSl = false; // Стоп уже перенесен на уровень BE или выше
+            const currentSlQty = Number(stopLossOrder.quantity || 0);
+            const qtyMatchesRemaining =
+              Math.abs(currentSlQty - positionAmt) < 1e-8;
+
+            if (currentSlPrice >= breakEvenPrice && qtyMatchesRemaining) {
+              needToUpdateSl = false; // Стоп уже перенесен на уровень BE и соответствует остатку позиции
               log("break_even_stop_already_in_place", {
                 symbol,
                 currentSlPrice,
-                breakEvenPrice
+                breakEvenPrice,
+                currentSlQty,
+                positionAmt
               });
             } else {
-              // Отменяем старый далекий стоп-лосс
+              // Отменяем старый стоп-лосс, если цена ниже BE или объем не совпадает с остатком
               step = "cancelling_old_stop_loss";
               log("cancelling_old_stop_loss", {
                 symbol,
                 orderId: stopLossOrder.orderId,
                 currentSlPrice,
-                breakEvenPrice
+                breakEvenPrice,
+                currentSlQty,
+                positionAmt
               });
               const cancelResult = await bingxRequest(
                 "/openApi/swap/v2/trade/order",
@@ -309,13 +343,13 @@ export const handler = async (event) => {
           }
 
           if (needToUpdateSl) {
-            // Выставляем новый Stop Loss по MARK_PRICE на уровень Безубыток + BE_DIFF
+            // Выставляем новый Stop Loss по MARK_PRICE на уровень Безубыток + BE_DIFF под остаток позиции
             const newSlParams = {
               symbol,
               side: "SELL",
               positionSide: "BOTH",
               type: "STOP_MARKET",
-              stopPrice: String(breakEvenPrice), // Переменная теперь задействована!
+              stopPrice: String(breakEvenPrice),
               price: "0",
               quantity: String(positionAmt),
               workingType: "MARK_PRICE"

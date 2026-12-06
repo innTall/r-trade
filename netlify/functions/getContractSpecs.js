@@ -1,10 +1,22 @@
 // netlify/functions/getContractSpecs.js
+function normalizeSwapSymbol(symbol) {
+  const clean = String(symbol ?? "")
+    .trim()
+    .toUpperCase();
+  if (!clean) return "";
+  if (clean.includes("-")) return clean;
+  if (clean.endsWith("USDT")) return `${clean.slice(0, -4)}-USDT`;
+  return `${clean}-USDT`;
+}
+
 export async function handler(event) {
-  const symbol = event.queryStringParameters?.symbol;
+  const rawSymbol = event.queryStringParameters?.symbol;
+  const symbol = normalizeSwapSymbol(rawSymbol);
 
   if (!symbol) {
     return {
       statusCode: 400,
+      headers: {"Content-Type": "application/json"},
       body: JSON.stringify({error: "Symbol parameter is required"})
     };
   }
@@ -23,6 +35,7 @@ export async function handler(event) {
     if (result.code !== 0 || !result.data) {
       return {
         statusCode: 500,
+        headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
           error: "Failed to fetch contracts from BingX",
           details: result
@@ -31,25 +44,26 @@ export async function handler(event) {
     }
 
     const contracts = Array.isArray(result.data) ? result.data : [result.data];
-    const contract = contracts.find((c) => c.symbol === symbol);
+    const contract = contracts.find(
+      (c) => String(c.symbol ?? "").toUpperCase() === symbol
+    );
 
     if (!contract) {
       return {
         statusCode: 404,
+        headers: {"Content-Type": "application/json"},
         body: JSON.stringify({error: `Contract ${symbol} not found`})
       };
     }
-
-		// Временный лог для проверки всех доступных полей контракта (включая плечо)
-    console.log(`[getContractSpecs] Raw contract data for ${symbol}:`, contract);
 
     const spec = {
       symbol: contract.symbol,
       quantityPrecision: Number(contract.quantityPrecision) || 0,
       pricePrecision: Number(contract.pricePrecision) || 2,
-			tradeMinQuantity: Number(contract.tradeMinQuantity) || 0.001,
-			// Проверяем возможные поля лимита плеча в публичном ответе
-      maxLeverage: Number(contract.maxLeverage || contract.maxLongLeverage) || 125
+      tradeMinQuantity: Number(contract.tradeMinQuantity) || 0.001,
+      // Проверяем доступные поля лимита плеча в публичном ответе биржи
+      maxLeverage:
+        Number(contract.maxLeverage || contract.maxLongLeverage) || 125
     };
 
     return {
@@ -57,10 +71,11 @@ export async function handler(event) {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(spec)
     };
-	} catch (error) {
-		console.error("[getContractSpecs] Error:", error);
+  } catch (error) {
+    console.error("[getContractSpecs] Error:", error);
     return {
       statusCode: 500,
+      headers: {"Content-Type": "application/json"},
       body: JSON.stringify({error: error.message})
     };
   }

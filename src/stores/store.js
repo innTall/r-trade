@@ -4,6 +4,16 @@ import {computed, ref} from "vue";
 
 export const DEFAULT_CALCULATION_BALANCE = 1000;
 
+function normalizeSwapSymbol(symbol) {
+  const clean = String(symbol ?? "")
+    .trim()
+    .toUpperCase();
+  if (!clean) return "";
+  if (clean.includes("-")) return clean;
+  if (clean.endsWith("USDT")) return `${clean.slice(0, -4)}-USDT`;
+  return `${clean}-USDT`;
+}
+
 export const useTradeStore = defineStore(
   "trade",
   () => {
@@ -20,18 +30,23 @@ export const useTradeStore = defineStore(
 
     // --- Contract Specs (loaded from BingX) ---
     const contractSpecs = ref({
-      quantityPrecision: 3, // дефолтные значения на случай сбоя сети
+      quantityPrecision: 3, // Дефолтные значения на случай сбоя сети
       pricePrecision: 2,
       tradeMinQuantity: 0.001,
       maxLeverage: 125
     });
 
-    // Экшен для получения спецификаций контракта
+    // Экшен для получения спецификаций контракта по полному символу биржи (например, BTC-USDT)
     async function fetchContractSpecs(symbol) {
+      const swapSymbol = normalizeSwapSymbol(symbol);
+      if (!swapSymbol) return;
+
       try {
-        console.log(`[Store] Fetching contract specs for symbol: ${symbol}`);
-        const response = `/.netlify/functions/getContractSpecs?symbol=${encodeURIComponent(symbol)}`;
-        const res = await fetch(response);
+        console.log(
+          `[Store] Fetching contract specs for symbol: ${swapSymbol}`
+        );
+        const endpoint = `/.netlify/functions/getContractSpecs?symbol=${encodeURIComponent(swapSymbol)}`;
+        const res = await fetch(endpoint);
         const data = await res.json();
 
         if (res.ok) {
@@ -85,7 +100,7 @@ export const useTradeStore = defineStore(
       S7,
       S8,
       S9,
-      S_comment,
+      S_comment
     };
   },
   {
