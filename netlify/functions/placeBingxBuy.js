@@ -3,6 +3,7 @@ import {createHmac, randomBytes} from "node:crypto";
 
 const BINGX_ORDER_URL =
   "https://open-api.bingx.com/openApi/swap/v2/trade/order";
+const MIN_ORDER_NOTIONAL_USDT = 3;
 
 function jsonResponse(statusCode, body) {
   return {
@@ -72,17 +73,30 @@ export async function handler(event) {
       beDiff
     } = requestData;
 
+    const parsedPrice = parsePositiveNumber(price);
+    const parsedQuantity = parsePositiveNumber(quantity);
+
     if (
       typeof symbol !== "string" ||
       !symbol.trim() ||
       typeof side !== "string" ||
       !["BUY", "SELL"].includes(side) ||
-      parsePositiveNumber(price) === null ||
-      parsePositiveNumber(quantity) === null
+      parsedPrice === null ||
+      parsedQuantity === null
     ) {
       return jsonResponse(400, {
         error:
           "Order requires a valid symbol, side, positive price, and positive quantity"
+      });
+    }
+
+    const notionalUsdt = parsedPrice * parsedQuantity;
+    if (
+      !Number.isFinite(notionalUsdt) ||
+      notionalUsdt < MIN_ORDER_NOTIONAL_USDT
+    ) {
+      return jsonResponse(400, {
+        error: `Order notional (${notionalUsdt.toFixed(2)} USDT) is below minimum (${MIN_ORDER_NOTIONAL_USDT} USDT)`
       });
     }
 
@@ -94,6 +108,15 @@ export async function handler(event) {
           error: "Stop Loss stopPrice must be a valid positive number"
         });
       }
+      if (
+        (side === "BUY" && stopPrice >= parsedPrice) ||
+        (side === "SELL" && stopPrice <= parsedPrice)
+      ) {
+        return jsonResponse(400, {
+          error:
+            "Stop Loss stopPrice has invalid direction relative to entry price"
+        });
+      }
       validatedStopLoss = {stopPrice};
     }
 
@@ -103,6 +126,15 @@ export async function handler(event) {
       if (stopPrice === null) {
         return jsonResponse(400, {
           error: "Take Profit stopPrice must be a valid positive number"
+        });
+      }
+      if (
+        (side === "BUY" && stopPrice <= parsedPrice) ||
+        (side === "SELL" && stopPrice >= parsedPrice)
+      ) {
+        return jsonResponse(400, {
+          error:
+            "Take Profit stopPrice has invalid direction relative to entry price"
         });
       }
       validatedTakeProfit = {stopPrice};
@@ -198,9 +230,7 @@ export async function handler(event) {
     }
 
     const orderId =
-      result?.data?.order?.orderId ??
-      result?.data?.orderId ??
-      null;
+      result?.data?.order?.orderId ?? result?.data?.orderId ?? null;
 
     if (!response.ok || !result || (result.code !== 0 && result.code !== "0")) {
       console.error(

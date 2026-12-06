@@ -7,6 +7,8 @@ import { sendTelegramMessage } from "../composables/useTelegram.js";
 import { useBingxOrder } from "../composables/useBingxOrder.js";
 import TradingViewChart from "@/components/TradingViewChart.vue";
 
+const MIN_ORDER_NOTIONAL_USDT = 3;
+
 const store = useTradeStore();
 const { isLoading: isBingxLoading, sendOrderToBingx } = useBingxOrder();
 
@@ -56,6 +58,14 @@ function parsePositiveNumber(value, label) {
 	}
 
 	return { value: number };
+}
+
+// Округляем цену до pricePrecision контракта через целые тики
+function roundPriceToPrecision(price, pricePrecision) {
+	const safePrecision =
+		Number.isInteger(pricePrecision) && pricePrecision >= 0 ? pricePrecision : 2;
+	const multiplier = Math.pow(10, safePrecision);
+	return Number((Math.round(price * multiplier) / multiplier).toFixed(safePrecision));
 }
 
 function clearAllLong() {
@@ -130,15 +140,10 @@ async function sendBingx() {
 		alert(entryPriceResult.error);
 		return;
 	}
-	const entryPrice = entryPriceResult.value;
 
 	const stopPriceResult = parsePositiveNumber(store.L7, "Stop Loss");
 	if (stopPriceResult.error) {
 		alert(stopPriceResult.error);
-		return;
-	}
-	if (stopPriceResult.value >= entryPrice) {
-		alert("For a Long trade, Stop Loss must be below the entry price.");
 		return;
 	}
 
@@ -147,23 +152,42 @@ async function sendBingx() {
 		alert(tp1PriceResult.error);
 		return;
 	}
-	if (tp1PriceResult.value <= entryPrice) {
-		alert("For a Long trade, TP1 must be above the entry price.");
-		return;
-	}
 
 	const tp2PriceResult = parsePositiveNumber(store.L9, "TP2");
 	if (tp2PriceResult.error) {
 		alert(tp2PriceResult.error);
 		return;
 	}
-	if (tp2PriceResult.value <= entryPrice || tp2PriceResult.value <= tp1PriceResult.value) {
-		alert("For a Long trade, TP2 must be above both entry price and TP1.");
-		return;
-	}
 
 	if (longErrors.value?.L6 || longErrors.value?.L7 || longErrors.value?.L8 || longErrors.value?.L9) {
 		alert("Please check price inputs before submitting the order.");
+		return;
+	}
+
+	// Округляем все цены по pricePrecision контракта и проверяем их порядок после округления
+	const pricePrecision = Number(store.contractSpecs?.pricePrecision ?? 2);
+	const entryPrice = roundPriceToPrecision(entryPriceResult.value, pricePrecision);
+	const stopPrice = roundPriceToPrecision(stopPriceResult.value, pricePrecision);
+	const tp1Price = roundPriceToPrecision(tp1PriceResult.value, pricePrecision);
+	const tp2Price = roundPriceToPrecision(tp2PriceResult.value, pricePrecision);
+
+	if (entryPrice <= 0 || stopPrice <= 0 || tp1Price <= 0 || tp2Price <= 0) {
+		alert("Rounded prices must be greater than zero for this contract precision.");
+		return;
+	}
+
+	if (stopPrice >= entryPrice) {
+		alert("For a Long trade, Stop Loss must remain below the entry price after price rounding.");
+		return;
+	}
+
+	if (tp1Price <= entryPrice) {
+		alert("For a Long trade, TP1 must remain above the entry price after price rounding.");
+		return;
+	}
+
+	if (tp2Price <= entryPrice || tp2Price <= tp1Price) {
+		alert("For a Long trade, TP2 must remain above both entry price and TP1 after price rounding.");
 		return;
 	}
 
@@ -200,6 +224,15 @@ async function sendBingx() {
 		}
 	}
 
+	// Проверяем минимальный номинал позиции в USDT
+	const notionalUsdt = totalQtyNum * entryPrice;
+	if (!Number.isFinite(notionalUsdt) || notionalUsdt < MIN_ORDER_NOTIONAL_USDT) {
+		alert(
+			`Position value (${notionalUsdt.toFixed(2)} USDT) is below minimum notional (${MIN_ORDER_NOTIONAL_USDT} USDT).`
+		);
+		return;
+	}
+
 	// Точность округления объема из спецификаций контракта (по умолчанию 3)
 	const precision = store.contractSpecs?.quantityPrecision ?? 3;
 	const quantity = totalQtyNum.toFixed(precision);
@@ -224,14 +257,14 @@ async function sendBingx() {
 		quantity,
 		tp1Qty,
 		remQty,
-		tp1Price: tp1PriceResult.value,
-		tp2Price: tp2PriceResult.value,
+		tp1Price,
+		tp2Price,
 		beDiff: store.beDiff,
 		stopLoss: {
-			stopPrice: stopPriceResult.value
+			stopPrice
 		},
 		takeProfit: {
-			stopPrice: tp2PriceResult.value
+			stopPrice: tp2Price
 		}
 	};
 
