@@ -39,7 +39,7 @@ const status = computed(() => {
 function getErrorMessage(error) {
   return error instanceof Error && error.message
     ? error.message
-    : "Не удалось получить баланс BingX.";
+    : "Failed to fetch BingX balance.";
 }
 
 // Функция загрузки с возможностью принудительного рефреша
@@ -54,7 +54,7 @@ async function loadBalance(force = false) {
       try {
         result = await response.json();
       } catch {
-        throw new Error("Сервис BingX вернул некорректный JSON.");
+        throw new Error("BingX service returned invalid JSON.");
       }
 
       if (!response.ok) {
@@ -63,7 +63,7 @@ async function loadBalance(force = false) {
             typeof result.error === "string" &&
             result.error.trim()
             ? result.error
-            : `Не удалось получить баланс (HTTP ${response.status}).`;
+            : `Failed to fetch balance (HTTP ${response.status}).`;
         throw new Error(message);
       }
 
@@ -77,7 +77,7 @@ async function loadBalance(force = false) {
         typeof result.receivedAt !== "string" ||
         !Number.isFinite(Date.parse(result.receivedAt))
       ) {
-        throw new Error("Сервис BingX вернул некорректные данные баланса.");
+        throw new Error("BingX service returned invalid balance data.");
       }
 
       balanceState.receivedAt = result.receivedAt;
@@ -101,7 +101,7 @@ onMounted(() => loadBalance());
   <div class="relative flex min-w-0 items-center gap-1">
     <!-- Клик по блоку баланса принудительно обновляет его с биржи -->
     <div class="min-w-0 leading-tight cursor-pointer hover:opacity-80 transition-opacity"
-      title="Нажмите, чтобы обновить баланс" @click="loadBalance(true)">
+      title="Click to refresh balance" @click="loadBalance(true)">
       <div class="whitespace-nowrap text-xs font-semibold text-white">
         {{ formattedBalance }}
       </div>
@@ -110,11 +110,11 @@ onMounted(() => loadBalance());
 
     <button type="button"
       class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full focus:outline-none focus:ring-2 focus:ring-gray-400"
-      :aria-label="`Состояние баланса BingX: ${status === 'loading'
-          ? 'загрузка'
-          : status === 'error'
-            ? 'ошибка'
-            : 'актуален'
+      :aria-label="`BingX balance status: ${status === 'loading'
+        ? 'loading'
+        : status === 'error'
+          ? 'error'
+          : 'up to date'
         }`" :aria-expanded="showDetails" @click="showDetails = !showDetails">
       <span class="h-2 w-2 rounded-full" :class="{
         'bg-yellow-400': status === 'loading',
@@ -126,20 +126,20 @@ onMounted(() => loadBalance());
     <div v-if="showDetails"
       class="absolute bottom-full right-0 z-20 mb-2 w-64 rounded bg-gray-700 p-2 text-xs text-gray-100 shadow-lg"
       role="status">
-      <p v-if="status === 'loading'">Загрузка баланса BingX…</p>
+      <p v-if="status === 'loading'">Loading BingX balance…</p>
       <template v-else>
         <p v-if="balanceState.error" class="text-red-300">
-          Ошибка: {{ balanceState.error }}
+          Error: {{ balanceState.error }}
         </p>
         <p v-if="lastUpdated" class="mt-1 text-gray-300">
-          Последнее успешное обновление: {{ lastUpdated }}
+          Last successful update: {{ lastUpdated }}
         </p>
         <p v-else-if="!balanceState.error" class="text-gray-300">
-          Время обновления недоступно.
+          Update time unavailable.
         </p>
         <button @click="loadBalance(true)"
           class="mt-2 w-full bg-blue-600 hover:bg-blue-500 text-white rounded px-2 py-1 text-center">
-          Обновить сейчас
+          Refresh now
         </button>
       </template>
     </div>

@@ -26,7 +26,23 @@ function handleSymbolClear() {
 	confirmedLongSymbol.value = "";
 }
 
-const { L1, L2, L3, L5, L10, L11, L12, L13, L14, longMessage, longErrors, a4 } = useTradeCalc();
+const {
+	L1,
+	L_tp1Qty,
+	L_remQty,
+	L_qtyError,
+	L2,
+	L3,
+	L5,
+	L10,
+	L11,
+	L12,
+	L13,
+	L14,
+	longMessage,
+	longErrors,
+	a4
+} = useTradeCalc();
 
 function parsePositiveNumber(value, label) {
 	const text = String(value ?? "").trim();
@@ -93,17 +109,23 @@ async function sendBingx() {
 
 	const symbol = String(store.L_symbol ?? "").trim().toUpperCase();
 	if (!symbol) {
-		alert("Заполните символ перед отправкой на BingX.");
+		alert("Please enter a symbol before sending to BingX.");
 		return;
 	}
 
-	const leverageResult = parsePositiveNumber(store.L4, "Плечо");
+	const leverageResult = parsePositiveNumber(store.L4, "Leverage");
 	if (leverageResult.error) {
 		alert(leverageResult.error);
 		return;
 	}
 
-	const entryPriceResult = parsePositiveNumber(store.L6, "Цена входа");
+	const maxLeverage = Number(store.contractSpecs?.maxLeverage);
+	if (Number.isFinite(maxLeverage) && maxLeverage > 0 && leverageResult.value > maxLeverage) {
+		alert(`Leverage (${leverageResult.value}) exceeds contract max leverage (${maxLeverage}).`);
+		return;
+	}
+
+	const entryPriceResult = parsePositiveNumber(store.L6, "Entry price");
 	if (entryPriceResult.error) {
 		alert(entryPriceResult.error);
 		return;
@@ -116,7 +138,7 @@ async function sendBingx() {
 		return;
 	}
 	if (stopPriceResult.value >= entryPrice) {
-		alert("Для длинной позиции Stop Loss должен быть ниже цены входа.");
+		alert("For a Long trade, Stop Loss must be below the entry price.");
 		return;
 	}
 
@@ -126,7 +148,7 @@ async function sendBingx() {
 		return;
 	}
 	if (tp1PriceResult.value <= entryPrice) {
-		alert("Для длинной позиции TP1 должен быть выше цены входа.");
+		alert("For a Long trade, TP1 must be above the entry price.");
 		return;
 	}
 
@@ -136,42 +158,58 @@ async function sendBingx() {
 		return;
 	}
 	if (tp2PriceResult.value <= entryPrice || tp2PriceResult.value <= tp1PriceResult.value) {
-		alert("Для длинной позиции TP2 должен быть выше цены входа и выше TP1.");
+		alert("For a Long trade, TP2 must be above both entry price and TP1.");
 		return;
 	}
 
 	if (longErrors.value?.L6 || longErrors.value?.L7 || longErrors.value?.L8 || longErrors.value?.L9) {
-		alert("Проверьте корректность введенных цен перед отправкой ордера.");
+		alert("Please check price inputs before submitting the order.");
 		return;
 	}
 
-	const contracts = Number(L1.value);
-	if (!Number.isFinite(contracts) || contracts <= 0) {
-		alert("Не удалось рассчитать корректное количество контрактов. Проверьте параметры сделки.");
+	if (L_qtyError.value) {
+		alert(L_qtyError.value);
+		return;
+	}
+
+	const totalQtyNum = Number(L1.value);
+	const tp1QtyNum = Number(L_tp1Qty.value);
+	const remQtyNum = Number(L_remQty.value);
+
+	if (
+		!Number.isFinite(totalQtyNum) ||
+		totalQtyNum <= 0 ||
+		!Number.isFinite(tp1QtyNum) ||
+		tp1QtyNum <= 0 ||
+		!Number.isFinite(remQtyNum) ||
+		remQtyNum <= 0
+	) {
+		alert("Unable to calculate valid split quantities. Check trade parameters.");
 		return;
 	}
 
 	const minQty = Number(store.contractSpecs?.tradeMinQuantity);
-	if (Number.isFinite(minQty) && minQty > 0 && contracts < minQty) {
-		alert(`Рассчитанный объем (${contracts}) меньше минимального для контракта (${minQty}).`);
-		return;
+	if (Number.isFinite(minQty) && minQty > 0) {
+		if (totalQtyNum < minQty) {
+			alert(`Calculated volume (${totalQtyNum}) is below contract minimum (${minQty}).`);
+			return;
+		}
+		if (tp1QtyNum < minQty || remQtyNum < minQty) {
+			alert(`TP1 (${tp1QtyNum}) and TP2 remainder (${remQtyNum}) must each be at least contract minimum (${minQty}).`);
+			return;
+		}
 	}
 
 	// Точность округления объема из спецификаций контракта (по умолчанию 3)
 	const precision = store.contractSpecs?.quantityPrecision ?? 3;
-	const quantity = contracts.toFixed(precision);
-	if (Number(quantity) <= 0) {
-		alert("Рассчитанное количество контрактов меньше минимально поддерживаемого значения.");
+	const quantity = totalQtyNum.toFixed(precision);
+	const tp1Qty = tp1QtyNum.toFixed(precision);
+	const remQty = remQtyNum.toFixed(precision);
+
+	if (Number(quantity) <= 0 || Number(tp1Qty) <= 0 || Number(remQty) <= 0) {
+		alert("Formatted order quantities are below the minimum supported value.");
 		return;
 	}
-
-	// Расчет разделенных объемов TP1 и остатка (remQty) на основе fixTp1 (например, 50%)
-	const tp1Percentage = Number(store.fixTp1 ?? 50) / 100;
-	const tp1QtyVal = contracts * tp1Percentage;
-	const remQtyVal = contracts - tp1QtyVal;
-
-	const tp1Qty = tp1QtyVal.toFixed(precision);
-	const remQty = remQtyVal.toFixed(precision);
 
 	const symbolFormatted = symbol.includes("-")
 		? symbol
@@ -188,6 +226,7 @@ async function sendBingx() {
 		remQty,
 		tp1Price: tp1PriceResult.value,
 		tp2Price: tp2PriceResult.value,
+		beDiff: store.beDiff,
 		stopLoss: {
 			stopPrice: stopPriceResult.value
 		},

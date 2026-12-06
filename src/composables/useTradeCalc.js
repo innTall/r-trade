@@ -1,13 +1,13 @@
 // src/composables/useTradeCalc.js
 /**
  * CheatSheet of all computed values for Long and Short trades:
- * a4 = Сумма риска ($)
- * L1 = Общий объем (Long)
- * L_tp1Qty = Объем TP1 (50% от L1)
- * L_remQty = Остаток объема для TP2
- * L2 = Стоимость позиции | L3 = Плечо ликвидации | L5 = Маржа
- * L10 = Общая прибыль | L11 = RR (Риск/Прибыль)
- * L12..L14 = Проценты TP1, TP2, SL | L15..L17 = Деньги TP1, TP2, SL
+ * a4 = Risk amount ($)
+ * L1 = Total volume (Long)
+ * L_tp1Qty = TP1 volume (rounded half of L1)
+ * L_remQty = Remaining volume for TP2 (L1 - L_tp1Qty)
+ * L2 = Position value | L3 = Liquidation leverage | L5 = Margin
+ * L10 = Total profit | L11 = RR (Risk/Reward)
+ * L12..L14 = TP1, TP2, SL percentages | L15..L17 = TP1, TP2, SL PnL ($)
  */
 
 import {computed} from "vue";
@@ -18,31 +18,41 @@ import {useTradeStore} from "../stores/store.js";
  */
 function calculateSplitVolumes(rawQty, specs) {
   const precision =
-    specs?.quantityPrecision != null ? Number(specs.quantityPrecision) : 4;
+    specs?.quantityPrecision != null ? Number(specs.quantityPrecision) : 3;
   const minQty =
     specs?.tradeMinQuantity != null ? Number(specs.tradeMinQuantity) : 0;
 
-  if (!rawQty || rawQty <= 0 || !isFinite(rawQty)) {
+  if (!rawQty || !Number.isFinite(rawQty) || rawQty <= 0) {
     return {totalQty: 0, tp1Qty: 0, remQty: 0, error: null};
   }
 
-  const multiplier = Math.pow(10, precision);
+  const safePrecision =
+    Number.isInteger(precision) && precision >= 0 ? precision : 3;
+  const multiplier = Math.pow(10, safePrecision);
+
+  // Округляем общий объем вниз по шагу контракта, чтобы не превысить заданный риск
   const totalTicks = Math.floor(rawQty * multiplier);
-  const minTicks = Math.round(minQty * multiplier);
+  const minTicks =
+    Number.isFinite(minQty) && minQty > 0 ? Math.round(minQty * multiplier) : 0;
 
-  const tp1Ticks = Math.floor(totalTicks / 2);
-  const remTicks = totalTicks - tp1Ticks; // Арифметический остаток
+  if (totalTicks <= 0) {
+    return {totalQty: 0, tp1Qty: 0, remQty: 0, error: null};
+  }
 
-  const totalQty = +(totalTicks / multiplier).toFixed(precision);
-  const tp1Qty = +(tp1Ticks / multiplier).toFixed(precision);
-  const remQty = +(remTicks / multiplier).toFixed(precision);
+  // Простое округление половины объема по шагу контракта; остаток — строгая разность
+  const tp1Ticks = Math.round(totalTicks / 2);
+  const remTicks = totalTicks - tp1Ticks;
+
+  const totalQty = Number((totalTicks / multiplier).toFixed(safePrecision));
+  const tp1Qty = Number((tp1Ticks / multiplier).toFixed(safePrecision));
+  const remQty = Number((remTicks / multiplier).toFixed(safePrecision));
 
   let error = null;
   if (minTicks > 0) {
     if (totalTicks < minTicks) {
-      error = `Объем (${totalQty}) меньше минимального (${minQty})`;
+      error = `Calculated volume (${totalQty}) is below contract minimum (${minQty}).`;
     } else if (tp1Ticks < minTicks || remTicks < minTicks) {
-      error = `Половина объема (${tp1Qty}) меньше мин. лота (${minQty}). Увеличьте риск или сузьте стоп.`;
+      error = `Split leg volume (TP1: ${tp1Qty}, TP2: ${remQty}) is below contract minimum (${minQty}). Increase risk or tighten stop loss.`;
     }
   }
 
@@ -61,10 +71,12 @@ export function useTradeCalc() {
 
   // --- Long ---
   const longVolumes = computed(() => {
-    if (store.L6 == null || store.L7 == null || store.L6 <= store.L7) {
+    const entry = Number(store.L6);
+    const stop = Number(store.L7);
+    if (!Number.isFinite(entry) || !Number.isFinite(stop) || entry <= stop) {
       return {totalQty: 0, tp1Qty: 0, remQty: 0, error: null};
     }
-    const rawQty = a4.value / (store.L6 - store.L7);
+    const rawQty = a4.value / (entry - stop);
     return calculateSplitVolumes(rawQty, store.contractSpecs);
   });
 
@@ -134,10 +146,12 @@ export function useTradeCalc() {
 
   // --- Short ---
   const shortVolumes = computed(() => {
-    if (store.S6 == null || store.S7 == null || store.S7 <= store.S6) {
+    const entry = Number(store.S6);
+    const stop = Number(store.S7);
+    if (!Number.isFinite(entry) || !Number.isFinite(stop) || stop <= entry) {
       return {totalQty: 0, tp1Qty: 0, remQty: 0, error: null};
     }
-    const rawQty = a4.value / (store.S7 - store.S6);
+    const rawQty = a4.value / (stop - entry);
     return calculateSplitVolumes(rawQty, store.contractSpecs);
   });
 

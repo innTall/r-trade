@@ -46,7 +46,12 @@ export function useBingxOrder() {
       }
 
       lastResult.value = data.data;
-      return {success: true, data: data.data};
+      return {
+        success: true,
+        orderId: data.orderId ?? null,
+        clientOrderId: data.clientOrderId ?? null,
+        data: data.data
+      };
     } catch (err) {
       const message =
         err instanceof Error
